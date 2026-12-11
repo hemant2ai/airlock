@@ -1,0 +1,28 @@
+{
+  "default": "allow",
+  "allow_tools": ["read_file", "run_shell"],
+  "deny_tools": ["delete_db"],
+  "hide_denied_in_list": true,
+  "deny_arg_patterns": [
+    {
+      "pattern": "rm\\s+-rf|mkfs|:\\(\\)\\{",
+      "reason": "Destructive shell command"
+    },
+    {
+      "pattern": "\\.env|id_rsa|aws_secret",
+      "reason": "Sensitive credential path"
+    },
+    {
+      "pattern": "DROP\\s+TABLE|TRUNCATE\\s+TABLE",
+      "reason": "Destructive SQL statement"
+    }
+  ],
+  "max_calls_per_tool": {
+    "run_shell": 2
+  },
+  "tool_cost_usd": {
+    "read_file": 0.001,
+    "run_shell": 0.02
+  },
+  "max_session_cost_usd": 0.05
+}
