@@ -243,6 +243,21 @@ class TestAirlockAdversarial(unittest.TestCase):
             ver_ok = subprocess.run([*GATE_CMD, "--verify-audit", str(audit_path)], capture_output=True, text=True)
             self.assertEqual(ver_ok.returncode, 0)
 
+            # Verify OTLP JSON span emission via OTEL_LOCAL_LOG (when running Python gate)
+            if not AIRLOCK_BIN:
+                otel_path = Path(tmp) / "otel.jsonl"
+                env = dict(os.environ, OTEL_LOCAL_LOG=str(otel_path))
+                subprocess.run(
+                    [*GATE_CMD, "--policy", str(POLICY), "--audit", str(Path(tmp) / "a2.jsonl"), "--", sys.executable, str(DEMO_SERVER)],
+                    input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "read_file", "arguments": {"path": "README.md"}}}) + "\n",
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    check=True,
+                )
+                span_doc = json.loads(otel_path.read_text(encoding="utf-8").splitlines()[0])
+                self.assertEqual(span_doc["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["name"], "mcp.tools/call")
+
 
 if __name__ == "__main__":
     unittest.main()
