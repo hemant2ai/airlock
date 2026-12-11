@@ -128,10 +128,11 @@ airlock --verify-audit audit.jsonl
 ---
 
 ## Contributing (`good-first-issue` Ideas)
-- Try to bypass `allowed_roots` with additional Unicode / OS path edge cases (and add a failing test)
+- Try to bypass `allowed_roots` with Windows UNC, 8.3 short paths, or Unicode edge cases (and add a failing test)
 - Add TOML policy loading (`policy.toml`) alongside `policy.json`
 - Add interactive terminal/webhook approval prompts (`decision: "ASK"`)
-- Add `--max-response-bytes` truncation for oversized tool outputs
+- Add session taint rules to block cross-tool exfiltration (e.g., `fetch_url` → `run_shell`)
+- Add Ed25519 session attestation (`--attest`) signing the final `audit.jsonl` root hash
 
 ## Run Tests
 ```bash
