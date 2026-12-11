@@ -17,8 +17,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import otel
-
 POLICY_VERSION = 1
 CASSETTE_VERSION = 1
 LOCKFILE_VERSION = 1
@@ -318,18 +316,6 @@ class AuditLogger:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        otel.emit_span(
-            "airlock",
-            f"mcp.{method}",
-            {
-                "session_id": self.session_id,
-                "tool": tool,
-                "decision": decision,
-                "rule": rule,
-                "bytes": byte_len,
-            },
-            ok=(decision in ("ALLOW", "SANITIZED")),
-        )
 
 
 def verify_audit_chain(path: Path) -> tuple[bool, str]:
