@@ -39,6 +39,9 @@ pub struct PolicyConfig {
     pub max_calls_per_tool: HashMap<String, usize>,
     pub max_bytes_per_session: Option<usize>,
     pub max_message_bytes: Option<usize>,
+    #[serde(default = "default_true")]
+    pub redact_secrets: bool,
+    pub max_response_bytes: Option<usize>,
     #[serde(default)]
     pub tool_cost_usd: HashMap<String, f64>,
     pub max_session_cost_usd: Option<f64>,
@@ -185,6 +188,9 @@ pub struct PolicyEngine {
     max_calls_per_tool: HashMap<String, usize>,
     max_bytes_per_session: Option<usize>,
     pub max_message_bytes: usize,
+    pub redact_secrets: bool,
+    pub max_response_bytes: Option<usize>,
+    pub tainted_tools: HashSet<String>,
     tool_costs: HashMap<String, f64>,
     max_session_cost: Option<f64>,
     base_dir: PathBuf,
@@ -236,6 +242,9 @@ impl PolicyEngine {
             max_calls_per_tool: cfg.max_calls_per_tool,
             max_bytes_per_session: cfg.max_bytes_per_session,
             max_message_bytes: cfg.max_message_bytes.unwrap_or(DEFAULT_MAX_MESSAGE_BYTES),
+            redact_secrets: cfg.redact_secrets,
+            max_response_bytes: cfg.max_response_bytes,
+            tainted_tools: HashSet::new(),
             tool_costs: cfg.tool_cost_usd,
             max_session_cost: cfg.max_session_cost_usd,
             base_dir,
@@ -246,7 +255,7 @@ impl PolicyEngine {
     }
 
     pub fn is_tool_allowed_name(&self, name: &str) -> bool {
-        if name.is_empty() || self.deny_tools.contains(name) {
+        if name.is_empty() || self.deny_tools.contains(name) || self.tainted_tools.contains(name) {
             return false;
         }
         if self.allow_tools.contains(name) {
@@ -259,6 +268,13 @@ impl PolicyEngine {
     }
 
     pub fn evaluate_call(&mut self, tool_name: &str, arguments: &Value, msg_bytes: usize) -> (bool, String, String) {
+        if self.tainted_tools.contains(tool_name) {
+            return (
+                false,
+                "rug_pull_lockfile".to_string(),
+                format!("Tool '{tool_name}' failed lockfile manifest verification (possible rug pull)."),
+            );
+        }
         if !self.is_tool_allowed_name(tool_name) {
             return (
                 false,

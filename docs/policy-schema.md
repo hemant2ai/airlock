@@ -40,6 +40,18 @@
 - `max_calls_per_tool`: Per-tool call cap per session.
 - `max_bytes_per_session`: Total JSON-RPC request byte cap per session.
 - `max_message_bytes`: Maximum single-message size in bytes (default `1048576`).
+- `redact_secrets` (`boolean`, default `true`): Mask AWS, GitHub, API keys, and private key blocks in tool responses.
+- `max_response_bytes` (`integer`, optional): Truncate outbound tool response strings exceeding this byte limit.
+
+## Lockfile Schema (`--write-lockfile` / `--lockfile`)
+```json
+{
+  "lock_version": 1,
+  "tools": {
+    "read_file": "<sha256-of-canonical-name-description-inputSchema>"
+  }
+}
+```
 
 ## Cassette Schema (`--record` / `--replay`)
 Each line in a `.jsonl` cassette file is:

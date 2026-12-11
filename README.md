@@ -109,6 +109,12 @@ airlock --verify-audit audit.jsonl
 
 ---
 
+## Lockfile Pinning & Response DLP (v0.2)
+- **Tool Manifest Pinning (Rug-Pull Defense):** Run `--write-lockfile airlock.lock.json` to pin SHA-256 hashes of each tool's `(name, description, inputSchema)`. Running with `--lockfile airlock.lock.json` strips and blocks any tool whose manifest drifts.
+- **Outbound Secret Redaction & Truncation:** Masks AWS keys (`AKIA...`), GitHub tokens (`ghp_...`), API keys (`sk-...`), and private keys in child responses (`redact_secrets: true`) and caps output size via `--max-response-bytes`.
+
+---
+
 ## Comparison
 
 | Project | Deployment Model | Local `stdio` Wrapping | Typed JSON-Pointer & Path Canon | Hash-Chained Audit & Strict Replay |

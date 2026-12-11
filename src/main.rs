@@ -1,6 +1,7 @@
 mod policy;
 
 use policy::{validate_policy_file, PolicyEngine};
+use regex::Regex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -14,6 +15,77 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CASSETTE_VERSION: u32 = 1;
+const LOCKFILE_VERSION: u32 = 1;
+
+fn tool_manifest_hash(tool: &Value) -> String {
+    let manifest = json!({
+        "name": tool.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+        "description": tool.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+        "inputSchema": tool.get("inputSchema").cloned().unwrap_or_else(|| json!({}))
+    });
+    sha256_hex(canonical_json_str(&manifest).as_bytes())
+}
+
+fn sanitize_response_value(val: &mut Value, redact_secrets: bool, max_bytes: Option<usize>) -> (usize, bool) {
+    match val {
+        Value::String(s) => {
+            let mut out = s.clone();
+            let mut redactions = 0usize;
+            if redact_secrets {
+                let patterns = [
+                    (r"AKIA[0-9A-Z]{16}", "[REDACTED:AWS_KEY]"),
+                    (r"gh[pousr]_[A-Za-z0-9_]{20,}", "[REDACTED:GITHUB_TOKEN]"),
+                    (r"sk-[A-Za-z0-9]{20,}", "[REDACTED:API_KEY]"),
+                    (r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----", "[REDACTED:PRIVATE_KEY]"),
+                ];
+                for (pat, repl) in patterns {
+                    if let Ok(rx) = Regex::new(pat) {
+                        let count = rx.find_iter(&out).count();
+                        if count > 0 {
+                            redactions += count;
+                            out = rx.replace_all(&out, repl).into_owned();
+                        }
+                    }
+                }
+            }
+            let mut truncated = false;
+            if let Some(limit) = max_bytes {
+                if out.len() > limit {
+                    let suffix = "... [TRUNCATED BY AIRLOCK]";
+                    let mut keep = limit.saturating_sub(suffix.len());
+                    while keep > 0 && !out.is_char_boundary(keep) {
+                        keep -= 1;
+                    }
+                    out = format!("{}{suffix}", &out[..keep]);
+                    truncated = true;
+                }
+            }
+            *s = out;
+            (redactions, truncated)
+        }
+        Value::Array(arr) => {
+            let mut red = 0usize;
+            let mut trunc = false;
+            for item in arr.iter_mut() {
+                let (r, t) = sanitize_response_value(item, redact_secrets, max_bytes);
+                red += r;
+                trunc = trunc || t;
+            }
+            (red, trunc)
+        }
+        Value::Object(map) => {
+            let mut red = 0usize;
+            let mut trunc = false;
+            for (_, v) in map.iter_mut() {
+                let (r, t) = sanitize_response_value(v, redact_secrets, max_bytes);
+                red += r;
+                trunc = trunc || t;
+            }
+            (red, trunc)
+        }
+        _ => (0, false),
+    }
+}
 
 fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -160,6 +232,9 @@ struct CliOpts {
     strict_replay: bool,
     dry_run: bool,
     timeout_ms: u64,
+    lockfile: Option<PathBuf>,
+    write_lockfile: Option<PathBuf>,
+    max_response_bytes: Option<usize>,
     cmd: Vec<String>,
 }
 
@@ -175,6 +250,9 @@ fn parse_args() -> Result<CliOpts, String> {
         strict_replay: false,
         dry_run: false,
         timeout_ms: 5000,
+        lockfile: None,
+        write_lockfile: None,
+        max_response_bytes: None,
         cmd: Vec::new(),
     };
     while let Some(arg) = args.next() {
@@ -190,6 +268,12 @@ fn parse_args() -> Result<CliOpts, String> {
             "--timeout-ms" => {
                 let raw = args.next().ok_or("Missing --timeout-ms value")?;
                 opts.timeout_ms = raw.parse().map_err(|_| "Invalid --timeout-ms integer".to_string())?;
+            }
+            "--lockfile" => opts.lockfile = Some(PathBuf::from(args.next().ok_or("Missing --lockfile path")?)),
+            "--write-lockfile" => opts.write_lockfile = Some(PathBuf::from(args.next().ok_or("Missing --write-lockfile path")?)),
+            "--max-response-bytes" => {
+                let raw = args.next().ok_or("Missing --max-response-bytes value")?;
+                opts.max_response_bytes = Some(raw.parse().map_err(|_| "Invalid --max-response-bytes integer".to_string())?);
             }
             "--" => {
                 opts.cmd.extend(args);
@@ -283,6 +367,28 @@ fn main() {
     let mut engine = PolicyEngine::from_file(&policy_path).unwrap_or_else(|e| {
         eprintln!("Failed to load policy {}: {e}", policy_path.display());
         std::process::exit(2);
+    });
+    if let Some(mrb) = opts.max_response_bytes {
+        engine.max_response_bytes = Some(mrb);
+    }
+    let pinned_hashes: Option<HashMap<String, String>> = opts.lockfile.as_ref().map(|lp| {
+        let raw = fs::read_to_string(lp).unwrap_or_else(|e| {
+            eprintln!("Failed to read lockfile {}: {e}", lp.display());
+            std::process::exit(2);
+        });
+        let val: Value = serde_json::from_str(&raw).unwrap_or_else(|_| std::process::exit(2));
+        if val.get("lock_version").and_then(|v| v.as_u64()) != Some(LOCKFILE_VERSION as u64) {
+            eprintln!("Invalid lock_version in lockfile");
+            std::process::exit(2);
+        }
+        val.get("tools")
+            .and_then(|t| t.as_object())
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default()
     });
     let mut audit = AuditLogger::new(opts.audit);
     let timeout = Duration::from_millis(opts.timeout_ms.max(100));
@@ -396,9 +502,66 @@ fn main() {
             forward_to_child(ch, rx, &req, has_id, timeout)?
         };
 
-        if method == "tools/list" && engine.hide_denied_in_list {
+        if method == "tools/list" {
             if let Some(tools) = resp.get_mut("result").and_then(|r| r.get_mut("tools")).and_then(|t| t.as_array_mut()) {
-                tools.retain(|t| t.get("name").and_then(|n| n.as_str()).map(|n| engine.is_tool_allowed_name(n)).unwrap_or(false));
+                let mut allowed_tools: Vec<Value> = tools
+                    .iter()
+                    .filter(|t| t.get("name").and_then(|n| n.as_str()).map(|n| engine.is_tool_allowed_name(n)).unwrap_or(false))
+                    .cloned()
+                    .collect();
+
+                if let Some(ref wlp) = opts.write_lockfile {
+                    let mut map = serde_json::Map::new();
+                    for t in &allowed_tools {
+                        if let Some(n) = t.get("name").and_then(|v| v.as_str()) {
+                            map.insert(n.to_string(), Value::String(tool_manifest_hash(t)));
+                        }
+                    }
+                    if let Some(parent) = wlp.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let _ = fs::write(
+                        wlp,
+                        serde_json::to_string_pretty(&json!({"lock_version": LOCKFILE_VERSION, "tools": map})).unwrap_or_default(),
+                    );
+                }
+
+                if let Some(ref pinned) = pinned_hashes {
+                    let mut verified = Vec::new();
+                    for t in allowed_tools {
+                        let tname = t.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let cur_hash = tool_manifest_hash(&t);
+                        if pinned.get(&tname).map(|s| s == &cur_hash).unwrap_or(false) {
+                            verified.push(t);
+                        } else {
+                            engine.tainted_tools.insert(tname.clone());
+                            audit.log(method, &tname, &json!({}), raw_bytes, "DENY", "rug_pull_lockfile", "Manifest hash mismatch against lockfile.");
+                        }
+                    }
+                    allowed_tools = verified;
+                }
+
+                if engine.hide_denied_in_list || pinned_hashes.is_some() {
+                    *tools = allowed_tools;
+                }
+            }
+        }
+
+        if method == "tools/call" && (engine.redact_secrets || engine.max_response_bytes.is_some()) {
+            if let Some(res) = resp.get_mut("result") {
+                let (redactions, truncated) = sanitize_response_value(res, engine.redact_secrets, engine.max_response_bytes);
+                if redactions > 0 || truncated {
+                    let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    audit.log(
+                        method,
+                        tool_name,
+                        &json!({"redactions": redactions, "truncated": truncated}),
+                        raw_bytes,
+                        "SANITIZED",
+                        "response_dlp",
+                        &format!("Redacted {redactions} secret(s); truncated={truncated}."),
+                    );
+                }
             }
         }
 

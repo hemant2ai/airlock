@@ -19,7 +19,64 @@ from typing import Any
 
 POLICY_VERSION = 1
 CASSETTE_VERSION = 1
+LOCKFILE_VERSION = 1
 DEFAULT_MAX_MESSAGE_BYTES = 1_048_576
+
+SECRET_PATTERNS = (
+    (re.compile(r"AKIA[0-9A-Z]{16}"), "[REDACTED:AWS_KEY]"),
+    (re.compile(r"gh[pousr]_[A-Za-z0-9_]{20,}"), "[REDACTED:GITHUB_TOKEN]"),
+    (re.compile(r"sk-[A-Za-z0-9]{20,}"), "[REDACTED:API_KEY]"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"), "[REDACTED:PRIVATE_KEY]"),
+)
+
+
+def tool_manifest_hash(tool: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        {
+            "name": tool.get("name", ""),
+            "description": tool.get("description", ""),
+            "inputSchema": tool.get("inputSchema", {}),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _redact_and_truncate_value(val: Any, redact_secrets: bool, max_bytes: int | None) -> tuple[Any, int, bool]:
+    redactions = 0
+    truncated = False
+    if isinstance(val, str):
+        out = val
+        if redact_secrets:
+            for rx, repl in SECRET_PATTERNS:
+                out, n = rx.subn(repl, out)
+                redactions += n
+        if max_bytes is not None:
+            encoded = out.encode("utf-8")
+            if len(encoded) > max_bytes:
+                suffix = "... [TRUNCATED BY AIRLOCK]"
+                keep = max(0, max_bytes - len(suffix))
+                out = encoded[:keep].decode("utf-8", errors="ignore") + suffix
+                truncated = True
+        return out, redactions, truncated
+    if isinstance(val, list):
+        new_list = []
+        for item in val:
+            ni, nr, nt = _redact_and_truncate_value(item, redact_secrets, max_bytes)
+            new_list.append(ni)
+            redactions += nr
+            truncated = truncated or nt
+        return new_list, redactions, truncated
+    if isinstance(val, dict):
+        new_dict = {}
+        for k, v in val.items():
+            nv, nr, nt = _redact_and_truncate_value(v, redact_secrets, max_bytes)
+            new_dict[k] = nv
+            redactions += nr
+            truncated = truncated or nt
+        return new_dict, redactions, truncated
+    return val, 0, False
 
 
 def resolve_json_pointer(doc: Any, pointer: str) -> tuple[bool, Any]:
@@ -112,6 +169,9 @@ class PolicyEngine:
         self.max_calls_per_tool: dict[str, int] = dict(policy.get("max_calls_per_tool", {}))
         self.max_bytes_per_session: int | None = policy.get("max_bytes_per_session")
         self.max_message_bytes: int = int(policy.get("max_message_bytes", DEFAULT_MAX_MESSAGE_BYTES))
+        self.redact_secrets: bool = bool(policy.get("redact_secrets", True))
+        self.max_response_bytes: int | None = policy.get("max_response_bytes")
+        self.tainted_tools: set[str] = set()
         self.tool_costs: dict[str, float] = dict(policy.get("tool_cost_usd", {}))
         self.max_session_cost: float | None = policy.get("max_session_cost_usd")
 
@@ -134,7 +194,7 @@ class PolicyEngine:
         return cls(data, base_dir=path.resolve().parent)
 
     def is_tool_allowed_name(self, name: str) -> bool:
-        if not name or name in self.deny_tools:
+        if not name or name in self.deny_tools or name in self.tainted_tools:
             return False
         if name in self.allow_tools:
             return True
@@ -144,6 +204,12 @@ class PolicyEngine:
 
     def evaluate_call(self, tool_name: str, arguments: Any, msg_bytes: int) -> tuple[bool, str, str]:
         """Return (allowed, rule_id, agent_actionable_reason)."""
+        if isinstance(tool_name, str) and tool_name in self.tainted_tools:
+            return (
+                False,
+                "rug_pull_lockfile",
+                f"Tool '{tool_name}' failed lockfile manifest verification (possible rug pull). Re-pin lockfile after review.",
+            )
         if not isinstance(tool_name, str) or not self.is_tool_allowed_name(tool_name):
             return (
                 False,
@@ -322,8 +388,19 @@ def run_proxy(
     strict_replay: bool = False,
     dry_run: bool = False,
     timeout_ms: int = 5000,
+    lockfile_path: Path | None = None,
+    write_lockfile_path: Path | None = None,
+    max_response_bytes_cli: int | None = None,
 ) -> int:
     engine = PolicyEngine.from_file(policy_path)
+    if max_response_bytes_cli is not None:
+        engine.max_response_bytes = max_response_bytes_cli
+    pinned_hashes: dict[str, str] | None = None
+    if lockfile_path is not None:
+        lock_data = json.loads(lockfile_path.read_text(encoding="utf-8"))
+        if lock_data.get("lock_version") != LOCKFILE_VERSION or not isinstance(lock_data.get("tools"), dict):
+            raise ValueError("Invalid lockfile format or lock_version.")
+        pinned_hashes = dict(lock_data["tools"])
     audit = AuditLogger(audit_path, session_id=uuid.uuid4().hex[:12])
     timeout_s = max(0.1, timeout_ms / 1000.0)
 
@@ -392,10 +469,54 @@ def run_proxy(
             if resp is None:
                 return None
 
-        if method == "tools/list" and engine.hide_denied_in_list and isinstance(resp.get("result"), dict):
+        if method == "tools/list" and isinstance(resp.get("result"), dict):
             tools = resp["result"].get("tools")
             if isinstance(tools, list):
-                resp["result"]["tools"] = [t for t in tools if isinstance(t, dict) and engine.is_tool_allowed_name(t.get("name", ""))]
+                allowed_tools = [t for t in tools if isinstance(t, dict) and engine.is_tool_allowed_name(t.get("name", ""))]
+                if write_lockfile_path is not None:
+                    lock_payload = {
+                        "lock_version": LOCKFILE_VERSION,
+                        "tools": {t["name"]: tool_manifest_hash(t) for t in allowed_tools if t.get("name")},
+                    }
+                    write_lockfile_path.parent.mkdir(parents=True, exist_ok=True)
+                    write_lockfile_path.write_text(json.dumps(lock_payload, indent=2) + "\n", encoding="utf-8")
+                if pinned_hashes is not None:
+                    verified = []
+                    for t in allowed_tools:
+                        tname = t.get("name", "")
+                        cur_hash = tool_manifest_hash(t)
+                        if pinned_hashes.get(tname) != cur_hash:
+                            engine.tainted_tools.add(tname)
+                            audit.log(
+                                method=method,
+                                tool=tname,
+                                args={},
+                                byte_len=raw_bytes,
+                                decision="DENY",
+                                rule="rug_pull_lockfile",
+                                reason=f"Manifest hash mismatch for '{tname}' against lockfile.",
+                            )
+                        else:
+                            verified.append(t)
+                    allowed_tools = verified
+                if engine.hide_denied_in_list or pinned_hashes is not None:
+                    resp["result"]["tools"] = allowed_tools
+
+        if method == "tools/call" and "result" in resp and (engine.redact_secrets or engine.max_response_bytes is not None):
+            clean_res, redactions, truncated = _redact_and_truncate_value(
+                resp["result"], engine.redact_secrets, engine.max_response_bytes
+            )
+            resp["result"] = clean_res
+            if redactions or truncated:
+                audit.log(
+                    method=method,
+                    tool=str(params.get("name", "")),
+                    args={"redactions": redactions, "truncated": truncated},
+                    byte_len=raw_bytes,
+                    decision="SANITIZED",
+                    rule="response_dlp",
+                    reason=f"Redacted {redactions} secret(s); truncated={truncated}.",
+                )
 
         if has_id and record_path is not None:
             record_path.parent.mkdir(parents=True, exist_ok=True)
@@ -471,6 +592,9 @@ def main() -> None:
     parser.add_argument("--strict-replay", action="store_true", help="Fail with exit code 1 on missing/unexpected replay calls.")
     parser.add_argument("--dry-run", action="store_true", help="Log WOULD_DENY without blocking calls.")
     parser.add_argument("--timeout-ms", type=int, default=5000, help="Child server response timeout in ms.")
+    parser.add_argument("--lockfile", type=Path, default=None, help="Verify tool manifests against airlock.lock.json.")
+    parser.add_argument("--write-lockfile", type=Path, default=None, help="Pin allowed tool hashes into lockfile JSON.")
+    parser.add_argument("--max-response-bytes", type=int, default=None, help="Truncate tool response strings above N bytes.")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="Target MCP server command after '--'.")
     args = parser.parse_args()
 
@@ -504,6 +628,9 @@ def main() -> None:
             strict_replay=args.strict_replay,
             dry_run=args.dry_run,
             timeout_ms=args.timeout_ms,
+            lockfile_path=args.lockfile,
+            write_lockfile_path=args.write_lockfile,
+            max_response_bytes_cli=args.max_response_bytes,
         )
     )
 
