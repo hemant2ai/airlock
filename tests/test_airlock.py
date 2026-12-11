@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-GATE = ROOT / "airlock.py"
+AIRLOCK_BIN = os.environ.get("AIRLOCK_BIN")
+GATE_CMD = [AIRLOCK_BIN] if AIRLOCK_BIN else [sys.executable, str(ROOT / "airlock.py")]
 DEMO_SERVER = ROOT / "demo_unsafe_server.py"
 POLICY = ROOT / "policy.json"
 
@@ -22,7 +23,7 @@ class TestAirlockAdversarial(unittest.TestCase):
         use_server: bool = True,
         check: bool = True,
     ) -> subprocess.CompletedProcess[str]:
-        cmd = [sys.executable, str(GATE), "--policy", str(policy_path), *extra_args]
+        cmd = [*GATE_CMD, "--policy", str(policy_path), *extra_args]
         if use_server:
             cmd.extend(["--", sys.executable, str(DEMO_SERVER)])
         stdin_data = "\n".join(lines) + "\n"
@@ -123,12 +124,12 @@ class TestAirlockAdversarial(unittest.TestCase):
             self.assertIn("EXECUTED run_shell", by_id[11]["result"]["content"][0]["text"])
 
             # Verify hash-chained audit log passes, then fails after tampering
-            ver_ok = subprocess.run([sys.executable, str(GATE), "--verify-audit", str(audit_path)], capture_output=True, text=True)
+            ver_ok = subprocess.run([*GATE_CMD, "--verify-audit", str(audit_path)], capture_output=True, text=True)
             self.assertEqual(ver_ok.returncode, 0)
 
             tampered = audit_path.read_text(encoding="utf-8").replace("ALLOW", "DENY", 1)
             audit_path.write_text(tampered, encoding="utf-8")
-            ver_bad = subprocess.run([sys.executable, str(GATE), "--verify-audit", str(audit_path)], capture_output=True, text=True)
+            ver_bad = subprocess.run([*GATE_CMD, "--verify-audit", str(audit_path)], capture_output=True, text=True)
             self.assertEqual(ver_bad.returncode, 1)
 
             # Strict replay succeeds on recorded calls, fails on unexpected call
@@ -142,13 +143,14 @@ class TestAirlockAdversarial(unittest.TestCase):
             self.assertEqual(rep_fail.returncode, 1)
 
     def test_validate_dry_run_noise_and_timeout(self) -> None:
-        val_ok = subprocess.run([sys.executable, str(GATE), "--policy", str(POLICY), "--validate"], capture_output=True, text=True)
-        self.assertEqual(val_ok.returncode, 0)
+        for p in [POLICY, *sorted((ROOT / "policies").glob("*.json"))]:
+            val_ok = subprocess.run([*GATE_CMD, "--policy", str(p), "--validate"], capture_output=True, text=True)
+            self.assertEqual(val_ok.returncode, 0, f"Policy failed validation: {p}")
 
         with tempfile.TemporaryDirectory() as tmp:
             bad_policy = Path(tmp) / "bad.json"
             bad_policy.write_text(json.dumps({"version": 99}), encoding="utf-8")
-            val_bad = subprocess.run([sys.executable, str(GATE), "--policy", str(bad_policy), "--validate"], capture_output=True, text=True)
+            val_bad = subprocess.run([*GATE_CMD, "--policy", str(bad_policy), "--validate"], capture_output=True, text=True)
             self.assertEqual(val_bad.returncode, 1)
 
             # Dry-run logs WOULD_DENY without blocking
@@ -169,7 +171,7 @@ class TestAirlockAdversarial(unittest.TestCase):
                 encoding="utf-8",
             )
             proc_t = subprocess.run(
-                [sys.executable, str(GATE), "--policy", str(POLICY), "--timeout-ms", "150", "--", sys.executable, str(noisy_hang)],
+                [*GATE_CMD, "--policy", str(POLICY), "--timeout-ms", "150", "--", sys.executable, str(noisy_hang)],
                 input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}) + "\n",
                 text=True,
                 capture_output=True,

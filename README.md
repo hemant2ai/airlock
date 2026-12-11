@@ -1,32 +1,56 @@
 # airlock
 
-[![CI (Rust + Python)](https://github.com/hemant2ai/airlock/actions/workflows/ci.yml/badge.svg)](https://github.com/hemant2ai/airlock/actions/workflows/ci.yml)
+[![CI (Rust + Python Parity)](https://github.com/hemant2ai/airlock/actions/workflows/ci.yml/badge.svg)](https://github.com/hemant2ai/airlock/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
 **`airlock` is a fail-closed, local-first `stdio` proxy for Model Context Protocol (MCP) servers that enforces typed argument policies, path canonicalization, call/byte budgets, hash-chained audit logs, and deterministic offline replay.**
 
 ---
 
+## Target Users & Threat Model
+
+- **Who this is for:** Individual developers wrapping local `stdio` MCP servers in Claude Desktop or Cursor, and teams running deterministic MCP regression tests in CI (`--strict-replay`).
+- **What `airlock` protects against:** A misbehaving or prompt-injected MCP client sending malformed, oversized, unauthorized, path-traversing, or rate-abusing JSON-RPC `tools/call` / batched requests to a local `stdio` MCP server.
+- **What `airlock` does NOT protect against:**
+  - **Allowed tools executing arbitrary code:** If your policy allows `run_shell` and permits `python -c "..."`, `airlock` inspects the JSON-RPC arguments—not OS syscalls inside the child process. Pair `airlock` with OS/container sandboxing for untrusted code execution.
+  - **Malicious server responses / prompt injection inside allowed data:** `airlock` does not run ML classifiers on unstructured text returned by an allowed tool.
+  - **Remote HTTP/SSE transports:** v0.1 targets local `stdio` MCP servers only.
+
+---
+
 ## Install & Run
 
-### Rust Binary
+### Rust Binary (Canonical Production Build)
 ```bash
 cargo build --release
-./target/release/airlock --policy policy.json --validate
-./target/release/airlock --policy policy.json --audit audit.jsonl -- python demo_unsafe_server.py
+./target/release/airlock --policy policies/strict-workspace.json --validate
+./target/release/airlock --policy policies/strict-workspace.json --audit audit.jsonl -- python demo_unsafe_server.py
 ```
 
-### Zero-Dependency Python
+### Zero-Dependency Python (Fallback / Prototyping)
 ```bash
-python airlock.py --policy policy.json --validate
-python airlock.py --policy policy.json --audit audit.jsonl -- python demo_unsafe_server.py
+python airlock.py --policy policies/strict-workspace.json --validate
+python airlock.py --policy policies/strict-workspace.json --audit audit.jsonl -- python demo_unsafe_server.py
 ```
+
+### Rust vs. Python Parity
+The **Rust binary (`src/`) is the canonical implementation** for production use due to memory safety and compile-time typing. `airlock.py` is maintained as a zero-dependency fallback for environments without a Rust toolchain. Both implementations are tested against the **identical adversarial JSON-RPC suite** ([`tests/test_airlock.py`](tests/test_airlock.py)) in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (`AIRLOCK_BIN=./target/release/airlock`).
+
+---
+
+## Baseline Policy Templates (`policies/`)
+
+Start from a tested baseline instead of writing rules from scratch (schema in [`docs/policy-schema.md`](docs/policy-schema.md)):
+
+| Template | Posture | Intended Use |
+|---|---|---|
+| [`policies/read-only.json`](policies/read-only.json) | Workspace reads only; denies `run_shell` & `delete_db` | Codebase exploration & review agents |
+| [`policies/no-shell.json`](policies/no-shell.json) | Allows `read_file` & `list_dir`; denies all shell execution | Safe local research assistants |
+| [`policies/strict-workspace.json`](policies/strict-workspace.json) | Workspace `allowed_roots`, secret/SSH deny regex, call & byte caps | Coding agents with bounded shell access |
 
 ---
 
 ## Claude Desktop & Cursor Config Snippets
-
-Wrap any existing `stdio` MCP server command with `airlock`:
 
 ### Claude Desktop (`claude_desktop_config.json`)
 ```json
@@ -35,7 +59,7 @@ Wrap any existing `stdio` MCP server command with `airlock`:
     "filesystem-guarded": {
       "command": "airlock",
       "args": [
-        "--policy", "/path/to/policy.json",
+        "--policy", "/path/to/policies/read-only.json",
         "--audit", "/path/to/audit.jsonl",
         "--",
         "npx", "-y", "@modelcontextprotocol/server-filesystem", "/path/to/workspace"
@@ -53,7 +77,7 @@ Wrap any existing `stdio` MCP server command with `airlock`:
       "command": "python",
       "args": [
         "/path/to/airlock.py",
-        "--policy", "/path/to/policy.json",
+        "--policy", "/path/to/policies/read-only.json",
         "--audit", "/path/to/audit.jsonl",
         "--",
         "npx", "-y", "@modelcontextprotocol/server-filesystem", "."
@@ -65,7 +89,9 @@ Wrap any existing `stdio` MCP server command with `airlock`:
 
 ---
 
-## Demo: Blocking `rm -rf` and `~/.ssh/id_rsa`
+## Demo & Adversarial Test Evidence
+
+See [`docs/adversarial-tests.md`](docs/adversarial-tests.md) for verified payloads covering `../`, `..%2f..%2f`, Unicode fullwidth `．．／`, `~/.ssh/id_rsa`, type confusion, batched bypass attempts, and audit tamper detection:
 
 ```text
 > {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_shell","arguments":{"cmd":"rm -rf /"}}}
@@ -77,25 +103,9 @@ Wrap any existing `stdio` MCP server command with `airlock`:
 
 Verify the SHA-256 hash-chained audit log after a session:
 ```bash
-python airlock.py --verify-audit audit.jsonl
+airlock --verify-audit audit.jsonl
 # Verified 2 audit entries cleanly.
 ```
-
----
-
-## Core Capabilities
-- **Fail-Closed by Default (`version: 1`):** Unknown tools, malformed JSON, unexpected field types, and oversized messages (`max_message_bytes`) are denied before reaching the child server. See [`docs/policy-schema.md`](docs/policy-schema.md).
-- **Typed JSON-Pointer Rules + Path Canonicalization:** Resolves `../`, symlinks, `~`, URL-encoded (`%2e%2e%2f`), and NFKC/Unicode slash variants before checking `allowed_roots` or `deny_regex`.
-- **Rule Parity:** `tools/list` filtering and `tools/call` enforcement use the same `is_tool_allowed_name` check so hidden tools cannot be invoked directly.
-- **Protocol Robustness:** Handles JSON-RPC batched requests (every item checked individually), notifications/cancellations, child timeouts (`--timeout-ms`), and non-JSON stdout noise.
-- **Dry-Run & CI Replay:** `--dry-run` logs `WOULD_DENY` without blocking; `--record` / `--replay --strict-replay` fails CI on missing or unexpected calls.
-
----
-
-## What This Does Not Protect Against
-- **Allowed tools executing arbitrary code:** If you allow `run_shell` and permit `python -c "..."`, `airlock` inspects the JSON-RPC arguments—not OS syscalls inside the child process. Pair `airlock` with container/OS sandboxing for untrusted code execution.
-- **Prompt injection inside allowed data:** `airlock` does not run ML classifiers on unstructured text returned by allowed tools.
-- **Remote HTTP/SSE MCP transports (yet):** v0.1 targets local `stdio` MCP servers.
 
 ---
 
@@ -103,7 +113,8 @@ python airlock.py --verify-audit audit.jsonl
 
 | Project | Deployment Model | Local `stdio` Wrapping | Typed JSON-Pointer & Path Canon | Hash-Chained Audit & Strict Replay |
 |---|---|---|---|---|
-| **`airlock`** | Single local binary / zero-dep Python | **Yes (drop-in)** | **Yes** | **Yes** |
+| **`airlock`** | Single Rust binary / zero-dep Python | **Yes (drop-in)** | **Yes** | **Yes** |
+| **`agent-airlock` / `mcp-airlock`** | Python proxy / middleware | Yes | Output sanitization / tracing focus | Tracing / dry-run focus |
 | **agentgateway** | Cloud-native proxy (K8s / HTTP / A2A) | Secondary | CEL expressions | Telemetry focus |
 | **Stacklok ToolHive** | Container runtime + K8s operator | Requires containers | Container isolation | Registry focus |
 | **Pomerium** | Enterprise zero-trust edge proxy | No (perimeter proxy) | Identity/JWT claims | Enterprise access logs |
@@ -111,15 +122,16 @@ python airlock.py --verify-audit audit.jsonl
 ---
 
 ## Contributing (`good-first-issue` Ideas)
+- Try to bypass `allowed_roots` with additional Unicode / OS path edge cases (and add a failing test)
 - Add TOML policy loading (`policy.toml`) alongside `policy.json`
 - Add interactive terminal/webhook approval prompts (`decision: "ASK"`)
 - Add `--max-response-bytes` truncation for oversized tool outputs
-- Add Windows symlink & UNC path edge-case tests in `cargo test`
 
 ## Run Tests
 ```bash
 cargo test
-python -m unittest discover -s tests -v
+cargo build --release
+AIRLOCK_BIN=./target/release/airlock python -m unittest discover -s tests -v
 ```
 
 ## License

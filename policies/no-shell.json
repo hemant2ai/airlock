@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "default": "deny",
+  "allow_tools": ["read_file", "list_dir"],
+  "deny_tools": ["run_shell", "delete_db"],
+  "hide_denied_in_list": true,
+  "arg_rules": [
+    {
+      "tool": "read_file",
+      "pointer": "/path",
+      "type": "string",
+      "allowed_roots": [".."],
+      "deny_regex": "(^|/)(?:\\.env(?:\\..*)?|id_rsa|id_ed25519|.*aws_secret.*)$",
+      "reason": "Credential files and paths outside workspace are denied."
+    }
+  ],
+  "max_bytes_per_session": 65536,
+  "max_message_bytes": 1048576
+}

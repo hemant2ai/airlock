@@ -1,4 +1,4 @@
-name: CI (Rust + Python)
+name: CI (Rust + Python Parity)
 
 on:
   push:
@@ -21,4 +21,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - run: cargo test --verbose
+      - run: cargo build --release
+      - name: Run shared adversarial suite against compiled Rust binary
+        env:
+          AIRLOCK_BIN: ./target/release/airlock
+        run: python -m unittest discover -s tests -v

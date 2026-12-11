@@ -80,6 +80,7 @@ fn url_decode_twice(input: &str) -> String {
 pub fn canonicalize_path_input(raw: &str, base_dir: &Path) -> PathBuf {
     let decoded = url_decode_twice(raw)
         .replace('\0', "")
+        .replace('．', ".")
         .replace('／', "/")
         .replace('＼', "\\");
     let expanded = if decoded == "~" || decoded.starts_with("~/") || decoded.starts_with("~\\") {
