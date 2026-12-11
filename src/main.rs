@@ -210,11 +210,11 @@ fn forward_to_child(
 ) -> Option<Value> {
     let req_id = req.get("id").cloned().unwrap_or(Value::Null);
     if let Ok(Some(_)) = child.try_wait() {
-        return Some(jsonrpc_error(&req_id, -32005, "[mcp-gate] Child MCP server exited unexpectedly."));
+        return Some(jsonrpc_error(&req_id, -32005, "[airlock] Child MCP server exited unexpectedly."));
     }
     if let Some(ref mut ch_in) = child.stdin {
         if writeln!(ch_in, "{req}").is_err() || ch_in.flush().is_err() {
-            return Some(jsonrpc_error(&req_id, -32005, "[mcp-gate] Failed writing to child MCP server."));
+            return Some(jsonrpc_error(&req_id, -32005, "[airlock] Failed writing to child MCP server."));
         }
     }
     if !has_id {
@@ -229,10 +229,10 @@ fn forward_to_child(
                 // Skip non-JSON stdout noise safely
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                return Some(jsonrpc_error(&req_id, -32006, "[mcp-gate] Child MCP server timed out."));
+                return Some(jsonrpc_error(&req_id, -32006, "[airlock] Child MCP server timed out."));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Some(jsonrpc_error(&req_id, -32005, "[mcp-gate] Child MCP server closed stdout."));
+                return Some(jsonrpc_error(&req_id, -32005, "[airlock] Child MCP server closed stdout."));
             }
         }
     }
@@ -346,11 +346,11 @@ fn main() {
 
     let mut handle_single = |req: Value, raw_bytes: usize| -> Option<Value> {
         let Some(obj) = req.as_object() else {
-            return Some(jsonrpc_error(&Value::Null, -32600, "[mcp-gate] Malformed JSON-RPC request."));
+            return Some(jsonrpc_error(&Value::Null, -32600, "[airlock] Malformed JSON-RPC request."));
         };
         if obj.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") || !obj.get("method").map(|v| v.is_string()).unwrap_or(false) {
             let rid = obj.get("id").cloned().unwrap_or(Value::Null);
-            return Some(jsonrpc_error(&rid, -32600, "[mcp-gate] Malformed JSON-RPC request."));
+            return Some(jsonrpc_error(&rid, -32600, "[airlock] Malformed JSON-RPC request."));
         }
         let has_id = obj.get("id").map(|v| !v.is_null()).unwrap_or(false);
         let req_id = obj.get("id").cloned().unwrap_or(Value::Null);
@@ -366,7 +366,7 @@ fn main() {
                 audit.log(method, tool_name, &arguments, raw_bytes, decision, &rule_id, &reason);
                 if !opts.dry_run {
                     return if has_id {
-                        Some(jsonrpc_error(&req_id, -32003, &format!("[mcp-gate:{rule_id}] {reason}")))
+                        Some(jsonrpc_error(&req_id, -32003, &format!("[airlock:{rule_id}] {reason}")))
                     } else {
                         None
                     };
@@ -388,7 +388,7 @@ fn main() {
                 if opts.strict_replay {
                     exit_code = 1;
                 }
-                jsonrpc_error(&req_id, -32004, &format!("[mcp-gate] Replay miss for {method}"))
+                jsonrpc_error(&req_id, -32004, &format!("[airlock] Replay miss for {method}"))
             }
         } else {
             let ch = child.as_mut().expect("child");
@@ -430,21 +430,21 @@ fn main() {
         }
         let raw_bytes = trimmed.len();
         if raw_bytes > engine.max_message_bytes {
-            let _ = writeln!(stdout, "{}", jsonrpc_error(&Value::Null, -32600, "[mcp-gate] Payload exceeds max_message_bytes."));
+            let _ = writeln!(stdout, "{}", jsonrpc_error(&Value::Null, -32600, "[airlock] Payload exceeds max_message_bytes."));
             let _ = stdout.flush();
             continue;
         }
         let parsed: Value = match serde_json::from_str(trimmed) {
             Ok(v) => v,
             Err(_) => {
-                let _ = writeln!(stdout, "{}", jsonrpc_error(&Value::Null, -32700, "[mcp-gate] Parse error (fail-closed)."));
+                let _ = writeln!(stdout, "{}", jsonrpc_error(&Value::Null, -32700, "[airlock] Parse error (fail-closed)."));
                 let _ = stdout.flush();
                 continue;
             }
         };
         if let Some(batch) = parsed.as_array() {
             if batch.is_empty() {
-                let _ = writeln!(stdout, "{}", jsonrpc_error(&Value::Null, -32600, "[mcp-gate] Empty JSON-RPC batch."));
+                let _ = writeln!(stdout, "{}", jsonrpc_error(&Value::Null, -32600, "[airlock] Empty JSON-RPC batch."));
                 let _ = stdout.flush();
                 continue;
             }

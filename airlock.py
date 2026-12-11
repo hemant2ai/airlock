@@ -1,4 +1,4 @@
-"""mcp-gate: Fail-closed stdio MCP policy, byte/rate budget, hash-chained audit, and strict replay proxy."""
+"""airlock: Fail-closed stdio MCP policy, byte/rate budget, hash-chained audit, and strict replay proxy."""
 
 from __future__ import annotations
 
@@ -294,7 +294,7 @@ def _forward_to_child(
 ) -> dict[str, Any] | None:
     assert proc.stdin is not None and proc.stdout is not None
     if proc.poll() is not None:
-        return _jsonrpc_error(req.get("id"), -32005, "[mcp-gate] Child MCP server exited unexpectedly.")
+        return _jsonrpc_error(req.get("id"), -32005, "[airlock] Child MCP server exited unexpectedly.")
     proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
     proc.stdin.flush()
     if not has_id:
@@ -302,9 +302,9 @@ def _forward_to_child(
     while True:
         line = _readline_with_timeout(proc.stdout, timeout_s)
         if line == "__TIMEOUT__":
-            return _jsonrpc_error(req.get("id"), -32006, f"[mcp-gate] Child MCP server timed out after {timeout_s}s.")
+            return _jsonrpc_error(req.get("id"), -32006, f"[airlock] Child MCP server timed out after {timeout_s}s.")
         if not line:
-            return _jsonrpc_error(req.get("id"), -32005, "[mcp-gate] Child MCP server closed stdout.")
+            return _jsonrpc_error(req.get("id"), -32005, "[airlock] Child MCP server closed stdout.")
         try:
             return json.loads(line)
         except json.JSONDecodeError:
@@ -357,7 +357,7 @@ def run_proxy(
     def handle_single(req: Any, raw_bytes: int) -> dict[str, Any] | None:
         nonlocal exit_code
         if not isinstance(req, dict) or req.get("jsonrpc") != "2.0" or not isinstance(req.get("method"), str):
-            return _jsonrpc_error(req.get("id") if isinstance(req, dict) else None, -32600, "[mcp-gate] Malformed JSON-RPC request (fail-closed).")
+            return _jsonrpc_error(req.get("id") if isinstance(req, dict) else None, -32600, "[airlock] Malformed JSON-RPC request (fail-closed).")
 
         has_id = "id" in req and req["id"] is not None
         req_id = req.get("id")
@@ -372,7 +372,7 @@ def run_proxy(
                 decision = "WOULD_DENY" if dry_run else "DENY"
                 audit.log(method=method, tool=str(tool_name), args=arguments, byte_len=raw_bytes, decision=decision, rule=rule_id, reason=reason)
                 if not dry_run:
-                    return _jsonrpc_error(req_id, -32003, f"[mcp-gate:{rule_id}] {reason}") if has_id else None
+                    return _jsonrpc_error(req_id, -32003, f"[airlock:{rule_id}] {reason}") if has_id else None
 
         if replay_path is not None:
             if not has_id:
@@ -385,7 +385,7 @@ def run_proxy(
             else:
                 if strict_replay:
                     exit_code = 1
-                resp = _jsonrpc_error(req_id, -32004, f"[mcp-gate] Replay miss for {method}")
+                resp = _jsonrpc_error(req_id, -32004, f"[airlock] Replay miss for {method}")
         else:
             assert proc is not None
             resp = _forward_to_child(proc, req, has_id, timeout_s)
@@ -421,19 +421,19 @@ def run_proxy(
                 continue
             raw_bytes = len(line.encode("utf-8"))
             if raw_bytes > engine.max_message_bytes:
-                sys.stdout.write(json.dumps(_jsonrpc_error(None, -32600, "[mcp-gate] Payload exceeds max_message_bytes (fail-closed).")) + "\n")
+                sys.stdout.write(json.dumps(_jsonrpc_error(None, -32600, "[airlock] Payload exceeds max_message_bytes (fail-closed).")) + "\n")
                 sys.stdout.flush()
                 continue
             try:
                 parsed = json.loads(line)
             except json.JSONDecodeError:
-                sys.stdout.write(json.dumps(_jsonrpc_error(None, -32700, "[mcp-gate] Parse error (fail-closed).")) + "\n")
+                sys.stdout.write(json.dumps(_jsonrpc_error(None, -32700, "[airlock] Parse error (fail-closed).")) + "\n")
                 sys.stdout.flush()
                 continue
 
             if isinstance(parsed, list):
                 if not parsed:
-                    sys.stdout.write(json.dumps(_jsonrpc_error(None, -32600, "[mcp-gate] Empty JSON-RPC batch.")) + "\n")
+                    sys.stdout.write(json.dumps(_jsonrpc_error(None, -32600, "[airlock] Empty JSON-RPC batch.")) + "\n")
                     sys.stdout.flush()
                     continue
                 out_batch = [r for r in (handle_single(item, raw_bytes // max(1, len(parsed))) for item in parsed) if r is not None]
@@ -461,7 +461,7 @@ def run_proxy(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="mcp-gate: Fail-closed stdio MCP policy, budget & replay proxy.")
+    parser = argparse.ArgumentParser(description="airlock: Fail-closed stdio MCP policy, budget & replay proxy.")
     parser.add_argument("--policy", type=Path, help="Path to policy.json file.")
     parser.add_argument("--validate", action="store_true", help="Validate policy.json and exit.")
     parser.add_argument("--verify-audit", type=Path, help="Verify hash-chained audit.jsonl and exit.")

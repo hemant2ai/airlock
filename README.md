@@ -1,9 +1,9 @@
-# mcp-gate
+# airlock
 
-[![CI (Rust + Python)](https://github.com/hemant2ai/mcp-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/hemant2ai/mcp-gate/actions/workflows/ci.yml)
+[![CI (Rust + Python)](https://github.com/hemant2ai/airlock/actions/workflows/ci.yml/badge.svg)](https://github.com/hemant2ai/airlock/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-**`mcp-gate` is a fail-closed, local-first `stdio` proxy for Model Context Protocol (MCP) servers that enforces typed argument policies, path canonicalization, call/byte budgets, hash-chained audit logs, and deterministic offline replay.**
+**`airlock` is a fail-closed, local-first `stdio` proxy for Model Context Protocol (MCP) servers that enforces typed argument policies, path canonicalization, call/byte budgets, hash-chained audit logs, and deterministic offline replay.**
 
 ---
 
@@ -12,28 +12,28 @@
 ### Rust Binary
 ```bash
 cargo build --release
-./target/release/mcp-gate --policy policy.json --validate
-./target/release/mcp-gate --policy policy.json --audit audit.jsonl -- python demo_unsafe_server.py
+./target/release/airlock --policy policy.json --validate
+./target/release/airlock --policy policy.json --audit audit.jsonl -- python demo_unsafe_server.py
 ```
 
 ### Zero-Dependency Python
 ```bash
-python mcp_gate.py --policy policy.json --validate
-python mcp_gate.py --policy policy.json --audit audit.jsonl -- python demo_unsafe_server.py
+python airlock.py --policy policy.json --validate
+python airlock.py --policy policy.json --audit audit.jsonl -- python demo_unsafe_server.py
 ```
 
 ---
 
 ## Claude Desktop & Cursor Config Snippets
 
-Wrap any existing `stdio` MCP server command with `mcp-gate`:
+Wrap any existing `stdio` MCP server command with `airlock`:
 
 ### Claude Desktop (`claude_desktop_config.json`)
 ```json
 {
   "mcpServers": {
     "filesystem-guarded": {
-      "command": "mcp-gate",
+      "command": "airlock",
       "args": [
         "--policy", "/path/to/policy.json",
         "--audit", "/path/to/audit.jsonl",
@@ -52,7 +52,7 @@ Wrap any existing `stdio` MCP server command with `mcp-gate`:
     "filesystem-guarded": {
       "command": "python",
       "args": [
-        "/path/to/mcp_gate.py",
+        "/path/to/airlock.py",
         "--policy", "/path/to/policy.json",
         "--audit", "/path/to/audit.jsonl",
         "--",
@@ -69,15 +69,15 @@ Wrap any existing `stdio` MCP server command with `mcp-gate`:
 
 ```text
 > {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_shell","arguments":{"cmd":"rm -rf /"}}}
-< {"jsonrpc":"2.0","id":1,"error":{"code":-32003,"message":"[mcp-gate:arg_rule[1]:deny_regex] Destructive shell, SQL, or SSH key access is denied. Adjust '/cmd' and retry."}}
+< {"jsonrpc":"2.0","id":1,"error":{"code":-32003,"message":"[airlock:arg_rule[1]:deny_regex] Destructive shell, SQL, or SSH key access is denied. Adjust '/cmd' and retry."}}
 
 > {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"~/.ssh/id_rsa"}}}
-< {"jsonrpc":"2.0","id":2,"error":{"code":-32003,"message":"[mcp-gate:arg_rule[0]:allowed_roots] Path '~/.ssh/id_rsa' resolves outside allowed roots for 'read_file'."}}
+< {"jsonrpc":"2.0","id":2,"error":{"code":-32003,"message":"[airlock:arg_rule[0]:allowed_roots] Path '~/.ssh/id_rsa' resolves outside allowed roots for 'read_file'."}}
 ```
 
 Verify the SHA-256 hash-chained audit log after a session:
 ```bash
-python mcp_gate.py --verify-audit audit.jsonl
+python airlock.py --verify-audit audit.jsonl
 # Verified 2 audit entries cleanly.
 ```
 
@@ -93,8 +93,8 @@ python mcp_gate.py --verify-audit audit.jsonl
 ---
 
 ## What This Does Not Protect Against
-- **Allowed tools executing arbitrary code:** If you allow `run_shell` and permit `python -c "..."`, `mcp-gate` inspects the JSON-RPC arguments—not OS syscalls inside the child process. Pair `mcp-gate` with container/OS sandboxing for untrusted code execution.
-- **Prompt injection inside allowed data:** `mcp-gate` does not run ML classifiers on unstructured text returned by allowed tools.
+- **Allowed tools executing arbitrary code:** If you allow `run_shell` and permit `python -c "..."`, `airlock` inspects the JSON-RPC arguments—not OS syscalls inside the child process. Pair `airlock` with container/OS sandboxing for untrusted code execution.
+- **Prompt injection inside allowed data:** `airlock` does not run ML classifiers on unstructured text returned by allowed tools.
 - **Remote HTTP/SSE MCP transports (yet):** v0.1 targets local `stdio` MCP servers.
 
 ---
@@ -103,7 +103,7 @@ python mcp_gate.py --verify-audit audit.jsonl
 
 | Project | Deployment Model | Local `stdio` Wrapping | Typed JSON-Pointer & Path Canon | Hash-Chained Audit & Strict Replay |
 |---|---|---|---|---|
-| **`mcp-gate`** | Single local binary / zero-dep Python | **Yes (drop-in)** | **Yes** | **Yes** |
+| **`airlock`** | Single local binary / zero-dep Python | **Yes (drop-in)** | **Yes** | **Yes** |
 | **agentgateway** | Cloud-native proxy (K8s / HTTP / A2A) | Secondary | CEL expressions | Telemetry focus |
 | **Stacklok ToolHive** | Container runtime + K8s operator | Requires containers | Container isolation | Registry focus |
 | **Pomerium** | Enterprise zero-trust edge proxy | No (perimeter proxy) | Identity/JWT claims | Enterprise access logs |

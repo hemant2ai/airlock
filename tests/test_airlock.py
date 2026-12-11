@@ -7,12 +7,12 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-GATE = ROOT / "mcp_gate.py"
+GATE = ROOT / "airlock.py"
 DEMO_SERVER = ROOT / "demo_unsafe_server.py"
 POLICY = ROOT / "policy.json"
 
 
-class TestMcpGateAdversarial(unittest.TestCase):
+class TestAirlockAdversarial(unittest.TestCase):
     def _run_gate(
         self,
         lines: list[str],
