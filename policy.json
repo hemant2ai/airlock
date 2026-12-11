@@ -1,28 +1,29 @@
 {
-  "default": "allow",
+  "version": 1,
+  "default": "deny",
   "allow_tools": ["read_file", "run_shell"],
   "deny_tools": ["delete_db"],
   "hide_denied_in_list": true,
-  "deny_arg_patterns": [
+  "arg_rules": [
     {
-      "pattern": "rm\\s+-rf|mkfs|:\\(\\)\\{",
-      "reason": "Destructive shell command"
+      "tool": "read_file",
+      "pointer": "/path",
+      "type": "string",
+      "allowed_roots": ["."],
+      "deny_regex": "(^|/)(?:\\.env(?:\\..*)?|id_rsa|id_ed25519|.*aws_secret.*)$",
+      "reason": "Path must stay inside workspace root and cannot target credential files."
     },
     {
-      "pattern": "\\.env|id_rsa|aws_secret",
-      "reason": "Sensitive credential path"
-    },
-    {
-      "pattern": "DROP\\s+TABLE|TRUNCATE\\s+TABLE",
-      "reason": "Destructive SQL statement"
+      "tool": "run_shell",
+      "pointer": "/cmd",
+      "type": "string",
+      "deny_regex": "(rm\\s+-rf|mkfs|:\\(\\)\\{|DROP\\s+TABLE|TRUNCATE\\s+TABLE|\\.ssh|id_rsa)",
+      "reason": "Destructive shell, SQL, or SSH key access is denied."
     }
   ],
   "max_calls_per_tool": {
     "run_shell": 2
   },
-  "tool_cost_usd": {
-    "read_file": 0.001,
-    "run_shell": 0.02
-  },
-  "max_session_cost_usd": 0.05
+  "max_bytes_per_session": 65536,
+  "max_message_bytes": 1048576
 }

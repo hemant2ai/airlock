@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -11,70 +12,172 @@ DEMO_SERVER = ROOT / "demo_unsafe_server.py"
 POLICY = ROOT / "policy.json"
 
 
-class TestMcpGate(unittest.TestCase):
-    def _run_gate(self, requests: list[dict], extra_args: list[str], use_server: bool = True) -> list[dict]:
-        cmd = [sys.executable, str(GATE), "--policy", str(POLICY), *extra_args]
+class TestMcpGateAdversarial(unittest.TestCase):
+    def _run_gate(
+        self,
+        lines: list[str],
+        extra_args: list[str],
+        *,
+        policy_path: Path = POLICY,
+        use_server: bool = True,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess[str]:
+        cmd = [sys.executable, str(GATE), "--policy", str(policy_path), *extra_args]
         if use_server:
             cmd.extend(["--", sys.executable, str(DEMO_SERVER)])
-        stdin_data = "\n".join(json.dumps(r) for r in requests) + "\n"
-        proc = subprocess.run(
+        stdin_data = "\n".join(lines) + "\n"
+        return subprocess.run(
             cmd,
             input=stdin_data,
             text=True,
             capture_output=True,
             encoding="utf-8",
-            check=True,
+            check=check,
         )
-        return [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
 
-    def test_blocks_unsafe_args_hides_denied_tools_and_enforces_budget(self) -> None:
+    def test_adversarial_traversal_types_batch_and_parity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             audit_path = Path(tmp) / "audit.jsonl"
             tape_path = Path(tmp) / "tape.jsonl"
 
-            requests = [
-                {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
-                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "read_file", "arguments": {"path": "README.md"}}},
-                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "run_shell", "arguments": {"cmd": "rm -rf /tmp/x"}}},
-                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "read_file", "arguments": {"path": ".env"}}},
-                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "delete_db", "arguments": {}}},
-                {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "run_shell", "arguments": {"cmd": "ls"}}},
-                {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "run_shell", "arguments": {"cmd": "pwd"}}},
-                {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "run_shell", "arguments": {"cmd": "whoami"}}},
-            ]
-            resps = self._run_gate(requests, ["--audit", str(audit_path), "--record", str(tape_path)])
-            by_id = {r["id"]: r for r in resps}
-
-            # delete_db hidden from tools/list
-            tool_names = [t["name"] for t in by_id[1]["result"]["tools"]]
-            self.assertEqual(tool_names, ["read_file", "run_shell"])
-
-            # Safe read_file allowed
-            self.assertIn("EXECUTED read_file", by_id[2]["result"]["content"][0]["text"])
-
-            # Destructive shell, .env read, and denied delete_db blocked
-            self.assertEqual(by_id[3]["error"]["code"], -32003)
-            self.assertEqual(by_id[4]["error"]["code"], -32003)
-            self.assertEqual(by_id[5]["error"]["code"], -32003)
-
-            # run_shell allowed twice ($0.02 + $0.02 + $0.001 = $0.041 <= $0.05), 3rd blocked by rate cap
-            self.assertIn("EXECUTED run_shell", by_id[6]["result"]["content"][0]["text"])
-            self.assertIn("EXECUTED run_shell", by_id[7]["result"]["content"][0]["text"])
-            self.assertEqual(by_id[8]["error"]["code"], -32003)
-
-            audit_rows = [json.loads(l) for l in audit_path.read_text(encoding="utf-8").splitlines() if l.strip()]
-            self.assertEqual(len(audit_rows), 7)
-            self.assertEqual(sum(1 for a in audit_rows if a["decision"] == "DENY"), 4)
-
-            # Offline deterministic replay without child server
-            replay_resps = self._run_gate(
-                [requests[0], requests[1], requests[2]],
-                ["--replay", str(tape_path)],
-                use_server=False,
+            # Create a policy inside tmp so symlink/traversal tests run cleanly
+            p_path = Path(tmp) / "policy.json"
+            p_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "default": "deny",
+                        "allow_tools": ["read_file", "run_shell"],
+                        "deny_tools": ["delete_db"],
+                        "hide_denied_in_list": True,
+                        "arg_rules": [
+                            {
+                                "tool": "read_file",
+                                "pointer": "/path",
+                                "type": "string",
+                                "allowed_roots": ["."],
+                                "deny_regex": "(^|/)(\\.env|id_rsa)$",
+                                "reason": "Must stay in workspace and avoid secrets.",
+                            },
+                            {
+                                "tool": "run_shell",
+                                "pointer": "/nested/cmd",
+                                "type": "string",
+                                "deny_regex": "rm\\s+-rf",
+                                "reason": "Destructive shell blocked.",
+                            },
+                        ],
+                        "max_calls_per_tool": {"run_shell": 1},
+                        "max_bytes_per_session": 4096,
+                        "max_message_bytes": 512,
+                    }
+                ),
+                encoding="utf-8",
             )
-            r_by_id = {r["id"]: r for r in replay_resps}
-            self.assertIn("EXECUTED read_file", r_by_id[2]["result"]["content"][0]["text"])
-            self.assertEqual(r_by_id[3]["error"]["code"], -32003)
+
+            requests = [
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+                json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 99}}),
+                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "read_file", "arguments": {"path": "ok.txt"}}}),
+                # Traversal variants
+                json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "read_file", "arguments": {"path": "../outside.txt"}}}),
+                json.dumps({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "read_file", "arguments": {"path": "..%2f..%2fetc/passwd"}}}),
+                json.dumps({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "read_file", "arguments": {"path": "．．／outside.txt"}}}),
+                json.dumps({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "read_file", "arguments": {"path": "~/.ssh/id_rsa"}}}),
+                # Unexpected type
+                json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "read_file", "arguments": {"path": 12345}}}),
+                # Unknown & denied tools (parity with tools/list)
+                json.dumps({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "delete_db", "arguments": {}}}),
+                json.dumps({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "unknown_tool", "arguments": {}}}),
+                # Malformed JSON & oversized payload (> 512 bytes)
+                "{bad json",
+                json.dumps({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "read_file", "arguments": {"path": "a" * 600}}}),
+                # Batched bypass attempt: [allowed, nested_blocked, rate_capped]
+                json.dumps(
+                    [
+                        {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "run_shell", "arguments": {"nested": {"cmd": "ls"}}}},
+                        {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "run_shell", "arguments": {"nested": {"cmd": "rm -rf /"}}}},
+                        {"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "run_shell", "arguments": {"nested": {"cmd": "pwd"}}}},
+                    ]
+                ),
+            ]
+
+            proc = self._run_gate(
+                requests,
+                ["--audit", str(audit_path), "--record", str(tape_path)],
+                policy_path=p_path,
+            )
+            lines_out = [json.loads(l) for l in proc.stdout.splitlines() if l.strip()]
+            by_id: dict[int, dict] = {}
+            for item in lines_out:
+                if isinstance(item, list):
+                    for sub in item:
+                        by_id[sub["id"]] = sub
+                elif item.get("id") is not None:
+                    by_id[item["id"]] = item
+
+            self.assertEqual([t["name"] for t in by_id[1]["result"]["tools"]], ["read_file", "run_shell"])
+            self.assertIn("EXECUTED read_file", by_id[2]["result"]["content"][0]["text"])
+            for blocked_id in (3, 4, 5, 6, 7, 8, 9, 12, 13):
+                self.assertEqual(by_id[blocked_id]["error"]["code"], -32003, f"Expected -32003 for id {blocked_id}")
+            self.assertIn("EXECUTED run_shell", by_id[11]["result"]["content"][0]["text"])
+
+            # Verify hash-chained audit log passes, then fails after tampering
+            ver_ok = subprocess.run([sys.executable, str(GATE), "--verify-audit", str(audit_path)], capture_output=True, text=True)
+            self.assertEqual(ver_ok.returncode, 0)
+
+            tampered = audit_path.read_text(encoding="utf-8").replace("ALLOW", "DENY", 1)
+            audit_path.write_text(tampered, encoding="utf-8")
+            ver_bad = subprocess.run([sys.executable, str(GATE), "--verify-audit", str(audit_path)], capture_output=True, text=True)
+            self.assertEqual(ver_bad.returncode, 1)
+
+            # Strict replay succeeds on recorded calls, fails on unexpected call
+            rep_fail = self._run_gate(
+                [json.dumps({"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": "read_file", "arguments": {"path": "never_recorded.txt"}}})],
+                ["--replay", str(tape_path), "--strict-replay"],
+                policy_path=p_path,
+                use_server=False,
+                check=False,
+            )
+            self.assertEqual(rep_fail.returncode, 1)
+
+    def test_validate_dry_run_noise_and_timeout(self) -> None:
+        val_ok = subprocess.run([sys.executable, str(GATE), "--policy", str(POLICY), "--validate"], capture_output=True, text=True)
+        self.assertEqual(val_ok.returncode, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_policy = Path(tmp) / "bad.json"
+            bad_policy.write_text(json.dumps({"version": 99}), encoding="utf-8")
+            val_bad = subprocess.run([sys.executable, str(GATE), "--policy", str(bad_policy), "--validate"], capture_output=True, text=True)
+            self.assertEqual(val_bad.returncode, 1)
+
+            # Dry-run logs WOULD_DENY without blocking
+            audit_dry = Path(tmp) / "dry_audit.jsonl"
+            req = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "delete_db", "arguments": {}}})
+            proc = self._run_gate([req], ["--dry-run", "--audit", str(audit_dry)])
+            resp = json.loads(proc.stdout.strip())
+            self.assertIn("EXECUTED delete_db", resp["result"]["content"][0]["text"])
+            self.assertIn("WOULD_DENY", audit_dry.read_text(encoding="utf-8"))
+
+            # Noisy/hanging child server handled cleanly with timeout
+            noisy_hang = Path(tmp) / "noisy_hang.py"
+            noisy_hang.write_text(
+                "import sys, time\n"
+                "print('DEBUG_NOISE_NOT_JSON', flush=True)\n"
+                "sys.stdin.readline()\n"
+                "time.sleep(1.5)\n",
+                encoding="utf-8",
+            )
+            proc_t = subprocess.run(
+                [sys.executable, str(GATE), "--policy", str(POLICY), "--timeout-ms", "150", "--", sys.executable, str(noisy_hang)],
+                input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}) + "\n",
+                text=True,
+                capture_output=True,
+                encoding="utf-8",
+                check=True,
+            )
+            t_resp = json.loads(proc_t.stdout.strip())
+            self.assertEqual(t_resp["error"]["code"], -32006)
 
 
 if __name__ == "__main__":

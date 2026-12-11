@@ -1,14 +1,58 @@
 mod policy;
 
-use policy::PolicyEngine;
+use policy::{validate_policy_file, PolicyEngine};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const CASSETTE_VERSION: u32 = 1;
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn canonical_json_str(v: &Value) -> String {
+    match v {
+        Value::Object(map) => {
+            let sorted: BTreeMap<&String, Value> = map
+                .iter()
+                .map(|(k, val)| (k, normalize_json(val)))
+                .collect();
+            serde_json::to_string(&sorted).unwrap_or_default()
+        }
+        Value::Array(arr) => {
+            let norm: Vec<Value> = arr.iter().map(normalize_json).collect();
+            serde_json::to_string(&norm).unwrap_or_default()
+        }
+        _ => serde_json::to_string(v).unwrap_or_default(),
+    }
+}
+
+fn normalize_json(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for k in keys {
+                out.insert(k.clone(), normalize_json(&map[k]));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(normalize_json).collect()),
+        _ => v.clone(),
+    }
+}
 
 fn now_unix_ms() -> u128 {
     SystemTime::now()
@@ -17,14 +61,81 @@ fn now_unix_ms() -> u128 {
         .unwrap_or(0)
 }
 
-fn append_jsonl(path: Option<&PathBuf>, record: &Value) {
-    let Some(p) = path else { return };
-    if let Some(parent) = p.parent() {
-        let _ = fs::create_dir_all(parent);
+struct AuditLogger {
+    path: Option<PathBuf>,
+    session_id: String,
+    seq: u64,
+    prev_hash: String,
+}
+
+impl AuditLogger {
+    fn new(path: Option<PathBuf>) -> Self {
+        let sid = format!("{:012x}", now_unix_ms() & 0xffff_ffff_ffff);
+        Self {
+            path,
+            session_id: sid,
+            seq: 0,
+            prev_hash: "0".repeat(64),
+        }
     }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
-        let _ = writeln!(f, "{}", record);
+
+    fn log(&mut self, method: &str, tool: &str, args: &Value, byte_len: usize, decision: &str, rule: &str, reason: &str) {
+        let Some(ref p) = self.path else { return };
+        self.seq += 1;
+        let args_sha = sha256_hex(canonical_json_str(args).as_bytes());
+        let mut payload = json!({
+            "ts_ms": now_unix_ms(),
+            "session_id": self.session_id,
+            "seq": self.seq,
+            "method": method,
+            "tool": tool,
+            "args_sha256": args_sha,
+            "bytes": byte_len,
+            "decision": decision,
+            "rule": rule,
+            "reason": reason,
+            "prev_hash": self.prev_hash
+        });
+        let entry_hash = sha256_hex(canonical_json_str(&payload).as_bytes());
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("entry_hash".to_string(), Value::String(entry_hash.clone()));
+        }
+        self.prev_hash = entry_hash;
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
+            let _ = writeln!(f, "{payload}");
+        }
     }
+}
+
+fn verify_audit_chain(path: &Path) -> Result<usize, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("Cannot read audit log: {e}"))?;
+    let mut expected_prev = "0".repeat(64);
+    let mut count = 0usize;
+    for (idx, line) in raw.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut row: Value = serde_json::from_str(line).map_err(|e| format!("Line {}: invalid JSON ({e})", idx + 1))?;
+        let recorded = row
+            .as_object_mut()
+            .and_then(|m| m.remove("entry_hash"))
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .ok_or_else(|| format!("Line {}: missing entry_hash", idx + 1))?;
+        let prev = row.get("prev_hash").and_then(|v| v.as_str()).unwrap_or("");
+        if prev != expected_prev {
+            return Err(format!("Line {}: prev_hash mismatch", idx + 1));
+        }
+        let computed = sha256_hex(canonical_json_str(&row).as_bytes());
+        if recorded != computed {
+            return Err(format!("Line {}: entry_hash mismatch (tampering detected)", idx + 1));
+        }
+        expected_prev = computed;
+        count += 1;
+    }
+    Ok(count)
 }
 
 fn jsonrpc_error(id: &Value, code: i64, message: &str) -> Value {
@@ -36,36 +147,99 @@ fn jsonrpc_error(id: &Value, code: i64, message: &str) -> Value {
 }
 
 fn canonical_key(method: &str, params: &Value) -> String {
-    format!("{method}::{}", serde_json::to_string(params).unwrap_or_default())
+    format!("{method}::{}", canonical_json_str(params))
 }
 
-fn parse_args() -> Result<(PathBuf, Option<PathBuf>, Option<PathBuf>, Option<PathBuf>, Vec<String>), String> {
-    let mut args = env::args().skip(1);
-    let mut policy: Option<PathBuf> = None;
-    let mut audit: Option<PathBuf> = None;
-    let mut record: Option<PathBuf> = None;
-    let mut replay: Option<PathBuf> = None;
-    let mut cmd: Vec<String> = Vec::new();
+struct CliOpts {
+    policy: Option<PathBuf>,
+    validate: bool,
+    verify_audit: Option<PathBuf>,
+    audit: Option<PathBuf>,
+    record: Option<PathBuf>,
+    replay: Option<PathBuf>,
+    strict_replay: bool,
+    dry_run: bool,
+    timeout_ms: u64,
+    cmd: Vec<String>,
+}
 
+fn parse_args() -> Result<CliOpts, String> {
+    let mut args = env::args().skip(1);
+    let mut opts = CliOpts {
+        policy: None,
+        validate: false,
+        verify_audit: None,
+        audit: None,
+        record: None,
+        replay: None,
+        strict_replay: false,
+        dry_run: false,
+        timeout_ms: 5000,
+        cmd: Vec::new(),
+    };
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--policy" => policy = Some(PathBuf::from(args.next().ok_or("Missing --policy path")?)),
-            "--audit" => audit = Some(PathBuf::from(args.next().ok_or("Missing --audit path")?)),
-            "--record" => record = Some(PathBuf::from(args.next().ok_or("Missing --record path")?)),
-            "--replay" => replay = Some(PathBuf::from(args.next().ok_or("Missing --replay path")?)),
+            "--policy" => opts.policy = Some(PathBuf::from(args.next().ok_or("Missing --policy path")?)),
+            "--validate" => opts.validate = true,
+            "--verify-audit" => opts.verify_audit = Some(PathBuf::from(args.next().ok_or("Missing --verify-audit path")?)),
+            "--audit" => opts.audit = Some(PathBuf::from(args.next().ok_or("Missing --audit path")?)),
+            "--record" => opts.record = Some(PathBuf::from(args.next().ok_or("Missing --record path")?)),
+            "--replay" => opts.replay = Some(PathBuf::from(args.next().ok_or("Missing --replay path")?)),
+            "--strict-replay" => opts.strict_replay = true,
+            "--dry-run" => opts.dry_run = true,
+            "--timeout-ms" => {
+                let raw = args.next().ok_or("Missing --timeout-ms value")?;
+                opts.timeout_ms = raw.parse().map_err(|_| "Invalid --timeout-ms integer".to_string())?;
+            }
             "--" => {
-                cmd.extend(args);
+                opts.cmd.extend(args);
                 break;
             }
             other => return Err(format!("Unknown argument: {other}")),
         }
     }
-    let policy_path = policy.ok_or("Usage: mcp-gate --policy policy.json [--audit audit.jsonl] [--record tape.jsonl | --replay tape.jsonl] -- <cmd...>")?;
-    Ok((policy_path, audit, record, replay, cmd))
+    Ok(opts)
+}
+
+fn forward_to_child(
+    child: &mut Child,
+    rx: &mpsc::Receiver<String>,
+    req: &Value,
+    has_id: bool,
+    timeout: Duration,
+) -> Option<Value> {
+    let req_id = req.get("id").cloned().unwrap_or(Value::Null);
+    if let Ok(Some(_)) = child.try_wait() {
+        return Some(jsonrpc_error(&req_id, -32005, "[mcp-gate] Child MCP server exited unexpectedly."));
+    }
+    if let Some(ref mut ch_in) = child.stdin {
+        if writeln!(ch_in, "{req}").is_err() || ch_in.flush().is_err() {
+            return Some(jsonrpc_error(&req_id, -32005, "[mcp-gate] Failed writing to child MCP server."));
+        }
+    }
+    if !has_id {
+        return None;
+    }
+    loop {
+        match rx.recv_timeout(timeout) {
+            Ok(line) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                    return Some(v);
+                }
+                // Skip non-JSON stdout noise safely
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Some(jsonrpc_error(&req_id, -32006, "[mcp-gate] Child MCP server timed out."));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Some(jsonrpc_error(&req_id, -32005, "[mcp-gate] Child MCP server closed stdout."));
+            }
+        }
+    }
 }
 
 fn main() {
-    let (policy_path, audit_path, record_path, replay_path, cmd) = match parse_args() {
+    let opts = match parse_args() {
         Ok(v) => v,
         Err(e) => {
             eprintln!("{e}");
@@ -73,19 +247,58 @@ fn main() {
         }
     };
 
+    if let Some(ref audit_file) = opts.verify_audit {
+        match verify_audit_chain(audit_file) {
+            Ok(n) => {
+                println!("Verified {n} audit entries cleanly.");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let policy_path = opts.policy.unwrap_or_else(|| {
+        eprintln!("--policy is required.");
+        std::process::exit(2);
+    });
+
+    if opts.validate {
+        match validate_policy_file(&policy_path) {
+            Ok(()) => {
+                println!("Policy is valid.");
+                std::process::exit(0);
+            }
+            Err(errs) => {
+                for e in errs {
+                    eprintln!("INVALID: {e}");
+                }
+                std::process::exit(1);
+            }
+        }
+    }
+
     let mut engine = PolicyEngine::from_file(&policy_path).unwrap_or_else(|e| {
         eprintln!("Failed to load policy {}: {e}", policy_path.display());
         std::process::exit(2);
     });
+    let mut audit = AuditLogger::new(opts.audit);
+    let timeout = Duration::from_millis(opts.timeout_ms.max(100));
 
     let mut replay_map: HashMap<String, VecDeque<Value>> = HashMap::new();
-    if let Some(ref rp) = replay_path {
+    if let Some(ref rp) = opts.replay {
         let raw = fs::read_to_string(rp).unwrap_or_else(|e| {
             eprintln!("Failed to read replay tape {}: {e}", rp.display());
             std::process::exit(2);
         });
         for line in raw.lines().filter(|l| !l.trim().is_empty()) {
             if let Ok(entry) = serde_json::from_str::<Value>(line) {
+                if entry.get("cassette_version").and_then(|v| v.as_u64()) != Some(CASSETTE_VERSION as u64) {
+                    eprintln!("Unsupported cassette_version");
+                    std::process::exit(2);
+                }
                 let method = entry.get("method").and_then(|v| v.as_str()).unwrap_or("");
                 let params = entry.get("params").cloned().unwrap_or_else(|| json!({}));
                 if let Some(resp) = entry.get("response").cloned() {
@@ -96,136 +309,153 @@ fn main() {
     }
 
     let mut child: Option<Child> = None;
-    let mut child_out: Option<BufReader<std::process::ChildStdout>> = None;
+    let mut rx_opt: Option<mpsc::Receiver<String>> = None;
 
-    if replay_path.is_none() {
-        if cmd.is_empty() {
+    if opts.replay.is_none() {
+        if opts.cmd.is_empty() {
             eprintln!("Provide a target MCP server command after '--' or pass --replay.");
             std::process::exit(2);
         }
-        let mut spawned = Command::new(&cmd[0])
-            .args(&cmd[1..])
+        let mut spawned = Command::new(&opts.cmd[0])
+            .args(&opts.cmd[1..])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
             .unwrap_or_else(|e| {
-                eprintln!("Failed to spawn {}: {e}", cmd[0]);
+                eprintln!("Failed to spawn {}: {e}", opts.cmd[0]);
                 std::process::exit(1);
             });
-        child_out = spawned.stdout.take().map(BufReader::new);
+        let child_stdout = spawned.stdout.take().expect("child stdout");
+        let (tx, rx) = mpsc::channel::<String>();
+        thread::spawn(move || {
+            let reader = BufReader::new(child_stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        rx_opt = Some(rx);
         child = Some(spawned);
     }
 
+    let mut exit_code = 0i32;
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
-    for line_res in stdin.lock().lines() {
-        let Ok(line) = line_res else { break };
-        if line.trim().is_empty() {
-            continue;
+    let mut handle_single = |req: Value, raw_bytes: usize| -> Option<Value> {
+        let Some(obj) = req.as_object() else {
+            return Some(jsonrpc_error(&Value::Null, -32600, "[mcp-gate] Malformed JSON-RPC request."));
+        };
+        if obj.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") || !obj.get("method").map(|v| v.is_string()).unwrap_or(false) {
+            let rid = obj.get("id").cloned().unwrap_or(Value::Null);
+            return Some(jsonrpc_error(&rid, -32600, "[mcp-gate] Malformed JSON-RPC request."));
         }
-        let t0 = Instant::now();
-        let Ok(req) = serde_json::from_str::<Value>(&line) else { continue };
-        let req_id = req.get("id").cloned().unwrap_or(Value::Null);
-        let has_id = req.get("id").is_some();
-        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
-        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+        let has_id = obj.get("id").map(|v| !v.is_null()).unwrap_or(false);
+        let req_id = obj.get("id").cloned().unwrap_or(Value::Null);
+        let method = obj.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let params = obj.get("params").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
 
         if method == "tools/call" {
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let (allowed, reason, _cost) = engine.evaluate_call(tool_name, &arguments);
+            let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
+            let (allowed, rule_id, reason) = engine.evaluate_call(tool_name, &arguments, raw_bytes);
             if !allowed {
-                append_jsonl(
-                    audit_path.as_ref(),
-                    &json!({
-                        "ts_ms": now_unix_ms(),
-                        "method": method,
-                        "tool": tool_name,
-                        "decision": "DENY",
-                        "reason": reason,
-                        "cost_usd": 0.0,
-                        "latency_ms": t0.elapsed().as_secs_f64() * 1000.0
-                    }),
-                );
-                if has_id {
-                    let resp = jsonrpc_error(&req_id, -32003, &format!("[mcp-gate] {reason}"));
-                    let _ = writeln!(stdout, "{resp}");
-                    let _ = stdout.flush();
+                let decision = if opts.dry_run { "WOULD_DENY" } else { "DENY" };
+                audit.log(method, tool_name, &arguments, raw_bytes, decision, &rule_id, &reason);
+                if !opts.dry_run {
+                    return if has_id {
+                        Some(jsonrpc_error(&req_id, -32003, &format!("[mcp-gate:{rule_id}] {reason}")))
+                    } else {
+                        None
+                    };
                 }
-                continue;
             }
         }
 
-        let mut resp = if replay_path.is_some() {
+        let mut resp = if opts.replay.is_some() {
+            if !has_id {
+                return None;
+            }
             let key = canonical_key(method, &params);
             if let Some(mut r) = replay_map.get_mut(&key).and_then(|q| q.pop_front()) {
-                if has_id {
-                    if let Some(obj) = r.as_object_mut() {
-                        obj.insert("id".to_string(), req_id.clone());
-                    }
+                if let Some(m) = r.as_object_mut() {
+                    m.insert("id".to_string(), req_id.clone());
                 }
                 r
             } else {
-                jsonrpc_error(&req_id, -32004, &format!("[mcp-gate] No recorded tape entry for {method}"))
+                if opts.strict_replay {
+                    exit_code = 1;
+                }
+                jsonrpc_error(&req_id, -32004, &format!("[mcp-gate] Replay miss for {method}"))
             }
         } else {
-            let Some(ref mut ch) = child else { break };
-            if let Some(ref mut ch_in) = ch.stdin {
-                let _ = writeln!(ch_in, "{req}");
-                let _ = ch_in.flush();
-            }
-            if !has_id {
-                continue;
-            }
-            let Some(ref mut reader) = child_out else { break };
-            let mut resp_line = String::new();
-            if reader.read_line(&mut resp_line).unwrap_or(0) == 0 {
-                break;
-            }
-            serde_json::from_str(&resp_line).unwrap_or_else(|_| jsonrpc_error(&req_id, -32700, "Invalid JSON from child"))
+            let ch = child.as_mut().expect("child");
+            let rx = rx_opt.as_ref().expect("rx");
+            forward_to_child(ch, rx, &req, has_id, timeout)?
         };
 
         if method == "tools/list" && engine.hide_denied_in_list {
-            if let Some(tools) = resp
-                .get_mut("result")
-                .and_then(|r| r.get_mut("tools"))
-                .and_then(|t| t.as_array_mut())
-            {
-                tools.retain(|t| {
-                    t.get("name")
-                        .and_then(|n| n.as_str())
-                        .map(|n| engine.is_tool_allowed_name(n))
-                        .unwrap_or(false)
-                });
+            if let Some(tools) = resp.get_mut("result").and_then(|r| r.get_mut("tools")).and_then(|t| t.as_array_mut()) {
+                tools.retain(|t| t.get("name").and_then(|n| n.as_str()).map(|n| engine.is_tool_allowed_name(n)).unwrap_or(false));
             }
         }
 
-        if has_id && record_path.is_some() {
-            append_jsonl(
-                record_path.as_ref(),
-                &json!({ "method": method, "params": params, "response": resp }),
-            );
+        if has_id {
+            if let Some(ref rp) = opts.record {
+                if let Some(parent) = rp.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(rp) {
+                    let _ = writeln!(f, "{}", json!({"cassette_version": CASSETTE_VERSION, "method": method, "params": params, "response": resp}));
+                }
+            }
         }
 
         if method == "tools/call" {
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            append_jsonl(
-                audit_path.as_ref(),
-                &json!({
-                    "ts_ms": now_unix_ms(),
-                    "method": method,
-                    "tool": tool_name,
-                    "decision": "ALLOW",
-                    "reason": "allowed",
-                    "latency_ms": t0.elapsed().as_secs_f64() * 1000.0
-                }),
-            );
+            let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
+            audit.log(method, tool_name, &arguments, raw_bytes, "ALLOW", "allow", "allowed");
         }
 
-        if has_id {
-            let _ = writeln!(stdout, "{resp}");
+        if has_id { Some(resp) } else { None }
+    };
+
+    for line_res in stdin.lock().lines() {
+        let Ok(line) = line_res else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let raw_bytes = trimmed.len();
+        if raw_bytes > engine.max_message_bytes {
+            let _ = writeln!(stdout, "{}", jsonrpc_error(&Value::Null, -32600, "[mcp-gate] Payload exceeds max_message_bytes."));
+            let _ = stdout.flush();
+            continue;
+        }
+        let parsed: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = writeln!(stdout, "{}", jsonrpc_error(&Value::Null, -32700, "[mcp-gate] Parse error (fail-closed)."));
+                let _ = stdout.flush();
+                continue;
+            }
+        };
+        if let Some(batch) = parsed.as_array() {
+            if batch.is_empty() {
+                let _ = writeln!(stdout, "{}", jsonrpc_error(&Value::Null, -32600, "[mcp-gate] Empty JSON-RPC batch."));
+                let _ = stdout.flush();
+                continue;
+            }
+            let per_bytes = raw_bytes / batch.len().max(1);
+            let out: Vec<Value> = batch.iter().filter_map(|item| handle_single(item.clone(), per_bytes)).collect();
+            if !out.is_empty() {
+                let _ = writeln!(stdout, "{}", Value::Array(out));
+                let _ = stdout.flush();
+            }
+        } else if let Some(out) = handle_single(parsed, raw_bytes) {
+            let _ = writeln!(stdout, "{out}");
             let _ = stdout.flush();
         }
     }
@@ -234,4 +464,8 @@ fn main() {
         drop(ch.stdin.take());
         let _ = ch.wait();
     }
+    if opts.strict_replay && replay_map.values().any(|q| !q.is_empty()) {
+        std::process::exit(1);
+    }
+    std::process::exit(exit_code);
 }

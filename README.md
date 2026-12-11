@@ -1,43 +1,60 @@
-# mcp-gate (v0.1) — Local-First `stdio` MCP Policy, Budget & Replay Proxy
+# mcp-gate
 
-`mcp-gate` sits between any MCP host (Claude Desktop, Cursor, Antigravity, VS Code) and any local `stdio` MCP server to enforce:
+[![CI (Rust + Python)](https://github.com/hemant2ai/mcp-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/hemant2ai/mcp-gate/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-1. **Tool Allow/Deny + `tools/list` Filtering:** Hide or block dangerous tools (e.g. `delete_db`) before the agent can invoke them.
-2. **Argument-Level Rules (`policy.json`):** Regex rules inspect JSON-RPC `tools/call` arguments in real time—blocking `rm -rf`, `.env` / `id_rsa` reads, and destructive SQL before the child server executes.
-3. **Per-Tool Rate & Session Budget Caps:** Cap calls per tool (`max_calls_per_tool`) and total session spend (`max_session_cost_usd`).
-4. **Structured JSONL Audit Logs (`--audit`):** Record every `ALLOW` / `DENY` decision, reason, cost, and latency.
-5. **Deterministic Cassette Record & Replay (`--record` / `--replay`):** Record live MCP tool responses to `.jsonl` and replay them offline in CI with zero live servers.
+**`mcp-gate` is a fail-closed, local-first `stdio` proxy for Model Context Protocol (MCP) servers that enforces typed argument policies, path canonicalization, call/byte budgets, hash-chained audit logs, and deterministic offline replay.**
 
 ---
 
-## Quick Start
+## Install & Run
 
-### Option A: Rust Single Binary
+### Rust Binary
 ```bash
 cargo build --release
+./target/release/mcp-gate --policy policy.json --validate
 ./target/release/mcp-gate --policy policy.json --audit audit.jsonl -- python demo_unsafe_server.py
-
-# Run Rust unit tests
-cargo test
 ```
 
-### Option B: Zero-Dependency Python Prototype
+### Zero-Dependency Python
 ```bash
-# Run the demo blocking an unsafe shell command & logging to audit.jsonl
+python mcp_gate.py --policy policy.json --validate
 python mcp_gate.py --policy policy.json --audit audit.jsonl -- python demo_unsafe_server.py
 ```
 
-### Example MCP Client Config
-Wrap any existing `stdio` server without changing server code:
+---
+
+## Claude Desktop & Cursor Config Snippets
+
+Wrap any existing `stdio` MCP server command with `mcp-gate`:
+
+### Claude Desktop (`claude_desktop_config.json`)
+```json
+{
+  "mcpServers": {
+    "filesystem-guarded": {
+      "command": "mcp-gate",
+      "args": [
+        "--policy", "/path/to/policy.json",
+        "--audit", "/path/to/audit.jsonl",
+        "--",
+        "npx", "-y", "@modelcontextprotocol/server-filesystem", "/path/to/workspace"
+      ]
+    }
+  }
+}
+```
+
+### Cursor (`.cursor/mcp.json`)
 ```json
 {
   "mcpServers": {
     "filesystem-guarded": {
       "command": "python",
       "args": [
-        "mcp_gate.py",
-        "--policy", "policy.json",
-        "--audit", "audit.jsonl",
+        "/path/to/mcp_gate.py",
+        "--policy", "/path/to/policy.json",
+        "--audit", "/path/to/audit.jsonl",
         "--",
         "npx", "-y", "@modelcontextprotocol/server-filesystem", "."
       ]
@@ -46,17 +63,64 @@ Wrap any existing `stdio` server without changing server code:
 }
 ```
 
-### Run Tests
+---
+
+## Demo: Blocking `rm -rf` and `~/.ssh/id_rsa`
+
+```text
+> {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_shell","arguments":{"cmd":"rm -rf /"}}}
+< {"jsonrpc":"2.0","id":1,"error":{"code":-32003,"message":"[mcp-gate:arg_rule[1]:deny_regex] Destructive shell, SQL, or SSH key access is denied. Adjust '/cmd' and retry."}}
+
+> {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"~/.ssh/id_rsa"}}}
+< {"jsonrpc":"2.0","id":2,"error":{"code":-32003,"message":"[mcp-gate:arg_rule[0]:allowed_roots] Path '~/.ssh/id_rsa' resolves outside allowed roots for 'read_file'."}}
+```
+
+Verify the SHA-256 hash-chained audit log after a session:
 ```bash
-python -m unittest discover -s tests -v
+python mcp_gate.py --verify-audit audit.jsonl
+# Verified 2 audit entries cleanly.
 ```
 
 ---
 
-## Known Limits (v0.1) & Rust Roadmap
-- **v0.1 Scope:** `mcp_gate.py` is a zero-dependency Python prototype covering `stdio` JSON-RPC 2.0 proxying, argument regex policies, rate/budget caps, audit logs, and deterministic replay.
-- **Not Yet Included:** OAuth 2.1, On-Behalf-Of enterprise delegation, HTTP/SSE transport, and OS-level container/sandbox isolation (if an allowed tool runs arbitrary code, pair with OS/container sandboxing).
-- **Next Step (Rust Binary Port):** Port `PolicyEngine` and the `stdio` JSON-RPC loop to Rust (`serde_json` + `tokio`) once `rustup` is installed for a single `<5MB` native binary.
+## Core Capabilities
+- **Fail-Closed by Default (`version: 1`):** Unknown tools, malformed JSON, unexpected field types, and oversized messages (`max_message_bytes`) are denied before reaching the child server. See [`docs/policy-schema.md`](docs/policy-schema.md).
+- **Typed JSON-Pointer Rules + Path Canonicalization:** Resolves `../`, symlinks, `~`, URL-encoded (`%2e%2e%2f`), and NFKC/Unicode slash variants before checking `allowed_roots` or `deny_regex`.
+- **Rule Parity:** `tools/list` filtering and `tools/call` enforcement use the same `is_tool_allowed_name` check so hidden tools cannot be invoked directly.
+- **Protocol Robustness:** Handles JSON-RPC batched requests (every item checked individually), notifications/cancellations, child timeouts (`--timeout-ms`), and non-JSON stdout noise.
+- **Dry-Run & CI Replay:** `--dry-run` logs `WOULD_DENY` without blocking; `--record` / `--replay --strict-replay` fails CI on missing or unexpected calls.
+
+---
+
+## What This Does Not Protect Against
+- **Allowed tools executing arbitrary code:** If you allow `run_shell` and permit `python -c "..."`, `mcp-gate` inspects the JSON-RPC arguments—not OS syscalls inside the child process. Pair `mcp-gate` with container/OS sandboxing for untrusted code execution.
+- **Prompt injection inside allowed data:** `mcp-gate` does not run ML classifiers on unstructured text returned by allowed tools.
+- **Remote HTTP/SSE MCP transports (yet):** v0.1 targets local `stdio` MCP servers.
+
+---
+
+## Comparison
+
+| Project | Deployment Model | Local `stdio` Wrapping | Typed JSON-Pointer & Path Canon | Hash-Chained Audit & Strict Replay |
+|---|---|---|---|---|
+| **`mcp-gate`** | Single local binary / zero-dep Python | **Yes (drop-in)** | **Yes** | **Yes** |
+| **agentgateway** | Cloud-native proxy (K8s / HTTP / A2A) | Secondary | CEL expressions | Telemetry focus |
+| **Stacklok ToolHive** | Container runtime + K8s operator | Requires containers | Container isolation | Registry focus |
+| **Pomerium** | Enterprise zero-trust edge proxy | No (perimeter proxy) | Identity/JWT claims | Enterprise access logs |
+
+---
+
+## Contributing (`good-first-issue` Ideas)
+- Add TOML policy loading (`policy.toml`) alongside `policy.json`
+- Add interactive terminal/webhook approval prompts (`decision: "ASK"`)
+- Add `--max-response-bytes` truncation for oversized tool outputs
+- Add Windows symlink & UNC path edge-case tests in `cargo test`
+
+## Run Tests
+```bash
+cargo test
+python -m unittest discover -s tests -v
+```
 
 ## License
 [Apache-2.0](LICENSE)
