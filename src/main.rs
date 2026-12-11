@@ -447,6 +447,7 @@ fn main() {
     }
 
     let mut exit_code = 0i32;
+    let max_message_bytes = engine.max_message_bytes;
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
@@ -592,7 +593,7 @@ fn main() {
             continue;
         }
         let raw_bytes = trimmed.len();
-        if raw_bytes > engine.max_message_bytes {
+        if raw_bytes > max_message_bytes {
             let _ = writeln!(stdout, "{}", jsonrpc_error(&Value::Null, -32600, "[airlock] Payload exceeds max_message_bytes."));
             let _ = stdout.flush();
             continue;
